@@ -10,8 +10,9 @@ export interface CheckoutRequest {
 }
 
 export type PaymentEvent =
-  | { id: string; type: 'checkout.completed'; settlementId: string; sessionId: string }
+  | { id: string; type: 'checkout.completed'; settlementId: string; sessionId: string; paymentIntentId: string | null }
   | { id: string; type: 'checkout.expired'; settlementId: string; sessionId: string }
+  | { id: string; type: 'refunded'; paymentIntentId: string; amountRefundedMinor: number }
   | { id: string; type: 'ignored' };
 
 export interface PaymentGateway {
@@ -60,12 +61,26 @@ export class StripeGateway implements PaymentGateway {
       const session = event.data.object;
       const settlementId = session.metadata?.settlementId;
       if (settlementId) {
+        if (event.type === 'checkout.session.expired') {
+          return { id: event.id, type: 'checkout.expired', settlementId, sessionId: session.id };
+        }
+        const intent = session.payment_intent;
         return {
           id: event.id,
-          type: event.type === 'checkout.session.completed' ? 'checkout.completed' : 'checkout.expired',
+          type: 'checkout.completed',
           settlementId,
           sessionId: session.id,
+          paymentIntentId: typeof intent === 'string' ? intent : (intent?.id ?? null),
         };
+      }
+    }
+    if (event.type === 'charge.refunded') {
+      const charge = event.data.object;
+      const intent = charge.payment_intent;
+      const paymentIntentId = typeof intent === 'string' ? intent : intent?.id;
+      if (paymentIntentId) {
+        // amount_refunded is the running total for the charge, not this refund's amount.
+        return { id: event.id, type: 'refunded', paymentIntentId, amountRefundedMinor: charge.amount_refunded };
       }
     }
     return { id: event.id, type: 'ignored' };

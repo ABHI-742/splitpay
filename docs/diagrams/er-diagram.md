@@ -71,6 +71,8 @@ erDiagram
         string status
         string stripeSessionId UK
         string stripeEventId UK "webhook processed once"
+        string stripePaymentIntentId UK "matches refund events"
+        int refundedMinor "running refund total"
         datetime createdAt
         datetime updatedAt
     }

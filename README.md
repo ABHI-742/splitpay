@@ -19,6 +19,7 @@ Not available yet (see status). To try it locally, follow [Setup](#setup); the w
 | **Live balances** | Every member's balances update instantly over WebSockets, across all API instances |
 | **Debt simplification** | Greedy min-cash-flow: at most *n − 1* transfers for *n* members with a balance |
 | **Settle up** | Pay a suggested transfer with Stripe Checkout (test mode), or the receiver records a cash payment |
+| **Refunds** | A full or partial Stripe refund reopens that part of the debt, counted once even if webhooks repeat or arrive out of order |
 | **Recurring expenses** | Rent and subscriptions are added on a cron schedule by a BullMQ worker, with retries and a replayable dead-letter queue |
 | **Accounts** | Email and password, RS256 access tokens, rotating refresh tokens with reuse detection, rate-limited auth |
 | **Activity feed** | Every change is written to a per-group timeline |
@@ -98,6 +99,16 @@ Stripe delivers at least once, so the handler is written to be safe on repeats:
 2. If the event ID is already stored on the settlement, or the settlement is no longer `PENDING`, the event is acknowledged and ignored.
 3. The status change is `UPDATE … WHERE status = 'PENDING'` inside a transaction with its activity row. If two deliveries race past step 2, only one update matches a row; the other changes nothing and publishes nothing.
 
+### How are refunds handled?
+
+A settlement paid through Stripe stores its PaymentIntent ID. When a refund is issued in Stripe, the `charge.refunded` webhook reports `amount_refunded`, the **running total** refunded on that charge, not the amount of this one refund. The handler stores it as `refundedMinor` (capped at the settlement amount) with a single conditional update: `WHERE status IN ('PAID','REFUNDED') AND "refundedMinor" < new total`. That makes it safe in every delivery order:
+
+- a repeated event matches no row and changes nothing;
+- an older event arriving after a newer one has a smaller total, so it matches no row either;
+- two partial refunds of $10 and $20 end at $30 refunded whichever arrives first.
+
+Balances count `amountMinor − refundedMinor` for each paid settlement, so a refund puts exactly that much debt back. A fully refunded settlement moves to `REFUNDED`. A refund for a payment SplitPay doesn't know is acknowledged and ignored, so Stripe stops retrying it.
+
 ### How do you stop a debt being paid twice?
 
 Paying is a two-step flow (start checkout, Stripe confirms later), so a debtor could open several checkouts for the same $30 before any completes. Every new settlement now runs in one transaction that:
@@ -117,7 +128,7 @@ Each member's balance is reduced to one number: positive if the group owes them,
 ### How do you maintain ledger consistency?
 
 - **Integer money.** Amounts are stored as integer minor units (cents). Splits that don't divide evenly hand out the leftover cents deterministically, and the splits always sum to the total ([ADR-0001](docs/adr/0001-integer-money.md)).
-- **No stored balances.** An expense is one payer credit plus one debit per participant, written in a single transaction with its activity row. Balances are computed from the ledger in one SQL aggregate (`paid − owed + settlements sent − settlements received`), counting only `PAID` and `RECORDED_CASH` settlements, so there is no balance column that can drift ([ADR-0002](docs/adr/0002-ledger-balances.md)).
+- **No stored balances.** An expense is one payer credit plus one debit per participant, written in a single transaction with its activity row. Balances are computed from the ledger in one SQL aggregate (`paid − owed + settlements sent − settlements received`), counting `PAID`, `RECORDED_CASH` and `REFUNDED` settlements net of any refunded amount, so there is no balance column that can drift ([ADR-0002](docs/adr/0002-ledger-balances.md)).
 - **Guarded removals.** A member who still has a non-zero balance can't be removed, and only the payer or the group owner can delete an expense.
 - **Events after commit.** Real-time events are published only after the transaction commits, so clients never see a change that was rolled back.
 
@@ -133,17 +144,32 @@ docker run -d -p 56379:6379 redis:7-alpine
 cd apps/api && npm install && npx prisma generate && npm run lint && npm test
 ```
 
-**Results: 35 tests, 35 passing; `tsc` type check clean.** Measured locally on 2026-12-03 (Windows 11, Node.js, PostgreSQL 16 and Redis 7 in Docker); the same suite runs in CI on every push.
+**Results: 38 tests, 38 passing; `tsc` type check clean.** Measured locally on 2026-12-04 (Windows 11, Node.js, PostgreSQL 16 and Redis 7 in Docker); the same suite runs in CI on every push.
 
 | Suite | Tests | What it covers |
 | --- | --- | --- |
-| `api.test.ts` | 21 | Auth and refresh-token reuse, rate limits, splits and rounding, idempotency (including parallel duplicates), membership rules, pagination, Stripe webhook signatures and duplicates, overpayment, reserved checkouts, concurrent settlements, Stripe outage |
+| `api.test.ts` | 24 | Auth and refresh-token reuse, rate limits, splits and rounding, idempotency (including parallel duplicates), membership rules, pagination, Stripe webhook signatures and duplicates, overpayment, reserved checkouts, concurrent settlements, Stripe outage, full and partial refunds (in either order, repeated), refunds for unknown payments |
 | `recurring.redis.test.ts` | 3 | BullMQ scheduling, retries, dead-lettering and replay against real Redis |
 | `realtime.test.ts` | 2 | WebSocket fan-out to other members; sockets without a valid token are refused |
 | `debtSimplifier.test.ts` | 4 | At most *n − 1* transfers, every balance zeroed, settled groups, zero-sum check |
 | `splitCalculator.test.ts` | 5 | Equal, exact, percentage and share splits; leftover cents |
 
-Stripe Checkout session creation is the only faked call; webhooks are signed with a real Stripe signature. No load or latency numbers are published yet because none have been measured.
+Stripe Checkout session creation is the only faked call; webhooks are signed with a real Stripe signature.
+
+### Load test
+
+[`loadtest/expenses.js`](loadtest/expenses.js) is a [k6](https://k6.io) script: 20 groups of 4 members, then a constant arrival rate for 60 seconds, 70% `GET /groups/:id` (members, balances computed from the ledger, suggested transfers) and 30% `POST /groups/:id/expenses` (a four-way equal split).
+
+| Rate | Requests | Failed | `GET /groups/:id` p50 / p95 / p99 | `POST …/expenses` p50 / p95 / p99 |
+| --- | --- | --- | --- | --- |
+| 50 req/s | 3,180 | 0 | 12.9 / 22.7 / 32.1 ms | 29.6 / 56.2 / 81.5 ms |
+| 200 req/s | 12,181 | 0 | 6.2 / 9.4 / 12.1 ms | 16.5 / 24.5 / 29.9 ms |
+
+Measured on 2026-12-04 on one Windows 11 laptop: one API process built with `NODE_ENV=production`, PostgreSQL 16 and Redis 7 in Docker, k6 0.54 in Docker. Everything shares one machine, so treat these as a baseline for spotting regressions, not as production capacity. 200 req/s is the highest rate tried, not a measured limit. (Latency is lower at 200 than at 50 req/s, most likely because connections and the JIT stay warm at the higher rate.)
+
+```bash
+docker run --rm -e BASE_URL=http://host.docker.internal:4000 -e RATE=50 -v "$PWD/loadtest:/scripts" grafana/k6:0.54.0 run /scripts/expenses.js
+```
 
 ## Setup
 
@@ -200,16 +226,15 @@ splitpay/
 
 - Not deployed; no hosted demo yet
 - Single currency per group; no exchange rates
-- Stripe refunds are not handled (a refunded payment stays `PAID`)
+- Refunds are issued in the Stripe dashboard; there is no refund button in the app
 - Settlements are serialised per group by an advisory lock; fine for groups of people, not for one group with very high write volume
 - Real-time delivery is at-most-once by design; clients recover by refetching
-- No load testing yet, so no throughput or latency figures
+- Load figures come from one laptop, not from production hardware
 
 **Roadmap**
 
 - [ ] Deploy with a public demo, screenshots and a short walkthrough video
-- [ ] Measure p50/p95 latency for expense creation and balance reads under load
-- [ ] Handle `charge.refunded` webhooks
+- [ ] Re-run the load test against the deployed stack, with several API instances
 - [ ] Multi-currency groups with exchange rates
 - [ ] Receipt upload and scanning
 

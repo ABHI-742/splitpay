@@ -4,6 +4,7 @@ import type { Balance } from '../../domain/debtSimplifier';
 /**
  * Balances derived from the ledger (ADR-0002); nothing is stored.
  * balance = paid for others - owed + settlements sent - settlements received
+ * A settlement counts for what was not refunded (amountMinor - refundedMinor).
  * Positive means the group owes this member money.
  */
 export async function groupBalances(prisma: PrismaClient | Prisma.TransactionClient, groupId: string): Promise<Balance[]> {
@@ -22,12 +23,12 @@ export async function groupBalances(prisma: PrismaClient | Prisma.TransactionCli
       WHERE e."groupId" = ${groupId} GROUP BY s."userId"
     ) owed ON owed.uid = m."userId"
     LEFT JOIN (
-      SELECT "fromUserId" AS uid, SUM("amountMinor") AS total FROM "Settlement"
-      WHERE "groupId" = ${groupId} AND status IN ('PAID', 'RECORDED_CASH') GROUP BY "fromUserId"
+      SELECT "fromUserId" AS uid, SUM("amountMinor" - "refundedMinor") AS total FROM "Settlement"
+      WHERE "groupId" = ${groupId} AND status IN ('PAID', 'RECORDED_CASH', 'REFUNDED') GROUP BY "fromUserId"
     ) sent ON sent.uid = m."userId"
     LEFT JOIN (
-      SELECT "toUserId" AS uid, SUM("amountMinor") AS total FROM "Settlement"
-      WHERE "groupId" = ${groupId} AND status IN ('PAID', 'RECORDED_CASH') GROUP BY "toUserId"
+      SELECT "toUserId" AS uid, SUM("amountMinor" - "refundedMinor") AS total FROM "Settlement"
+      WHERE "groupId" = ${groupId} AND status IN ('PAID', 'RECORDED_CASH', 'REFUNDED') GROUP BY "toUserId"
     ) received ON received.uid = m."userId"
     WHERE m."groupId" = ${groupId}
     ORDER BY m."joinedAt"

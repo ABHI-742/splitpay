@@ -7,7 +7,7 @@
 | Money is never wrong | Amounts are stored as integer minor units (cents); splits distribute rounding remainders deterministically; balances are derived from ledger entries, never edited directly |
 | Everyone sees changes instantly | Every write publishes a group event on Redis; Socket.IO pushes it to members of that group's room |
 | Fewest possible payments | A greedy min-cash-flow algorithm produces at most n − 1 transfers for n members |
-| Nothing happens twice | Expenses accept an idempotency key, recurring runs have one key per rule and day, Stripe webhooks are processed once per event ID, and a debt cannot be settled twice, even with checkouts still open |
+| Nothing happens twice | Expenses accept an idempotency key, recurring runs have one key per rule and day, Stripe webhooks are processed once per event ID, refunds are counted once whatever the delivery order, and a debt cannot be settled twice, even with checkouts still open |
 | Failures are recoverable | Recurring jobs retry with exponential backoff, then land in a dead-letter queue that can be replayed |
 | Scales horizontally | Stateless API instances; every instance subscribes to one Redis pub/sub channel and emits to its own sockets |
 
@@ -105,6 +105,7 @@ Implemented in `apps/api/src/domain/debtSimplifier.ts`, with tests.
 | Settle a debt | Several open checkouts, concurrent cash records | Each new settlement runs in a transaction holding a per-group advisory lock (`pg_advisory_xact_lock`). Checkouts still `PENDING` count as reserved, and an amount larger than what is still owed after them is refused with `422`, so concurrent requests can never pay more than the debt |
 | Stripe outage at checkout | Checkout session creation fails | The Stripe call runs after the transaction commits (no lock held during network I/O). On failure the settlement is marked `FAILED`, releasing the reservation, and the client gets `502` |
 | Abandoned checkout | Debtor never pays | Checkout sessions expire after 30 minutes; the `checkout.session.expired` webhook marks the settlement `EXPIRED`, releasing the reservation |
+| Refund | Repeated or out-of-order `charge.refunded` events | The event carries the cumulative `amount_refunded`; it is stored as `refundedMinor` only `WHERE "refundedMinor" < new total`, so repeats and older events change nothing. Balances count `amountMinor − refundedMinor`; a full refund marks the settlement `REFUNDED` |
 | Recurring job failure | Database or Redis outage | 5 attempts with exponential backoff (30 s, 1 m, 2 m, 4 m); after the last attempt the job is copied to `recurring-expenses-dlq` with the error, then replayed with `npm run dlq:replay` |
 | Missed real-time event | Socket disconnected | Delivery is at-most-once; the client refetches everything on reconnect |
 

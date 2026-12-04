@@ -112,6 +112,10 @@ export function stripeWebhookRouter(deps: Deps): Router {
         res.json({ received: true });
         return;
       }
+      if (event.type === 'refunded') {
+        res.json(await applyRefund(deps, event.paymentIntentId, event.amountRefundedMinor));
+        return;
+      }
 
       const settlement = await prisma.settlement.findUnique({ where: { id: event.settlementId } });
       if (!settlement || settlement.stripeEventId === event.id || settlement.status !== 'PENDING') {
@@ -124,7 +128,11 @@ export function stripeWebhookRouter(deps: Deps): Router {
       const changed = await prisma.$transaction(async (tx) => {
         const updated = await tx.settlement.updateMany({
           where: { id: settlement.id, status: 'PENDING' },
-          data: { status, stripeEventId: event.id },
+          data: {
+            status,
+            stripeEventId: event.id,
+            ...(event.type === 'checkout.completed' ? { stripePaymentIntentId: event.paymentIntentId } : {}),
+          },
         });
         if (updated.count !== 1) return false;
         await tx.activity.create({
@@ -145,4 +153,38 @@ export function stripeWebhookRouter(deps: Deps): Router {
   );
 
   return router;
+}
+
+/**
+ * Applies a refund to the settlement paid by this payment intent. Stripe reports the charge's running
+ * refund total, so the update only ever raises refundedMinor: a retried or out-of-order delivery of an
+ * older refund event changes nothing, and no refund is counted twice. The unrefunded part keeps
+ * counting in balances, so a full refund reopens the debt and a partial one reopens that part.
+ */
+async function applyRefund(deps: Deps, paymentIntentId: string, amountRefundedMinor: number) {
+  const { prisma, events } = deps;
+  const settlement = await prisma.settlement.findUnique({ where: { stripePaymentIntentId: paymentIntentId } });
+  if (!settlement) return { received: true, unknownPayment: true };
+
+  const refundedMinor = Math.min(amountRefundedMinor, settlement.amountMinor);
+  const status = refundedMinor === settlement.amountMinor ? 'REFUNDED' : 'PAID';
+  const changed = await prisma.$transaction(async (tx) => {
+    const updated = await tx.settlement.updateMany({
+      where: { id: settlement.id, status: { in: ['PAID', 'REFUNDED'] }, refundedMinor: { lt: refundedMinor } },
+      data: { refundedMinor, status },
+    });
+    if (updated.count !== 1) return false;
+    await tx.activity.create({
+      data: {
+        groupId: settlement.groupId,
+        actorId: settlement.toUserId,
+        type: 'settlement.refunded',
+        payload: { settlementId: settlement.id, refundedMinor, amountMinor: settlement.amountMinor },
+      },
+    });
+    return true;
+  });
+  if (!changed) return { received: true, duplicate: true };
+  await events.publish({ type: 'settlement.updated', groupId: settlement.groupId, settlementId: settlement.id, status });
+  return { received: true };
 }

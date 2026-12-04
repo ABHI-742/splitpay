@@ -195,9 +195,76 @@ describe('settlements', () => {
       id: eventId,
       object: 'event',
       type: 'checkout.session.completed',
-      data: { object: { id: 'cs_test_1', object: 'checkout.session', metadata: { settlementId } } },
+      data: { object: { id: 'cs_test_1', object: 'checkout.session', payment_intent: 'pi_test_1', metadata: { settlementId } } },
     });
   }
+
+  function refunded(amountRefunded: number, eventId: string, paymentIntent = 'pi_test_1') {
+    return signedWebhook({
+      id: eventId,
+      object: 'event',
+      type: 'charge.refunded',
+      data: { object: { id: 'ch_test_1', object: 'charge', payment_intent: paymentIntent, amount: 3000, amount_refunded: amountRefunded } },
+    });
+  }
+
+  async function postWebhook(hook: { body: string; signature: string }) {
+    return request(app()).post('/webhooks/stripe').set('stripe-signature', hook.signature).set('Content-Type', 'application/json').send(hook.body).expect(200);
+  }
+
+  async function paidThroughStripe() {
+    const owing = await owingGroup();
+    const checkout = await request(app())
+      .post(`/groups/${owing.groupId}/settlements/checkout`)
+      .set(owing.bob.auth)
+      .send({ toUserId: owing.alice.id, amountMinor: 3000 })
+      .expect(201);
+    await postWebhook(completed(checkout.body.settlementId));
+    return { ...owing, settlementId: checkout.body.settlementId as string };
+  }
+
+  async function balancesOf(groupId: string, auth: { Authorization: string }) {
+    const group = await request(app()).get(`/groups/${groupId}`).set(auth).expect(200);
+    return group.body.balances.map((b: { amountMinor: number }) => b.amountMinor);
+  }
+
+  it('reopens the debt when a Stripe payment is fully refunded', async () => {
+    const { alice, bob, groupId, settlementId } = await paidThroughStripe();
+    expect(await balancesOf(groupId, alice.auth)).toEqual([0, 0]);
+
+    await postWebhook(refunded(3000, 'evt_refund_full'));
+
+    expect((await prisma.settlement.findUniqueOrThrow({ where: { id: settlementId } })).status).toBe('REFUNDED');
+    expect(await balancesOf(groupId, alice.auth)).toEqual([3000, -3000]);
+    expect(await prisma.activity.count({ where: { groupId, type: 'settlement.refunded' } })).toBe(1);
+    // The debt can be settled again.
+    await request(app()).post(`/groups/${groupId}/settlements/cash`).set(alice.auth).send({ fromUserId: bob.id, amountMinor: 3000 }).expect(201);
+  });
+
+  it('counts partial refunds once, whatever order or how often Stripe delivers them', async () => {
+    const { alice, groupId, settlementId } = await paidThroughStripe();
+
+    await postWebhook(refunded(1000, 'evt_refund_1'));
+    expect(await balancesOf(groupId, alice.auth)).toEqual([1000, -1000]);
+
+    // A second refund arrives, then the first one is redelivered late: the running total only rises.
+    await postWebhook(refunded(2500, 'evt_refund_2'));
+    const late = await postWebhook(refunded(1000, 'evt_refund_1'));
+    expect(late.body.duplicate).toBe(true);
+    await postWebhook(refunded(2500, 'evt_refund_2'));
+
+    const settlement = await prisma.settlement.findUniqueOrThrow({ where: { id: settlementId } });
+    expect(settlement).toMatchObject({ status: 'PAID', refundedMinor: 2500 });
+    expect(await balancesOf(groupId, alice.auth)).toEqual([2500, -2500]);
+    expect(await prisma.activity.count({ where: { groupId, type: 'settlement.refunded' } })).toBe(2);
+  });
+
+  it('ignores refunds for payments it did not take', async () => {
+    const { alice, groupId } = await paidThroughStripe();
+    const response = await postWebhook(refunded(3000, 'evt_refund_other', 'pi_someone_else'));
+    expect(response.body.unknownPayment).toBe(true);
+    expect(await balancesOf(groupId, alice.auth)).toEqual([0, 0]);
+  });
 
   it('settles a debt through Stripe Checkout and a signed webhook', async () => {
     const { alice, bob, groupId } = await owingGroup();
