@@ -47,6 +47,9 @@ export class StripeGateway implements PaymentGateway {
       metadata: { settlementId: request.settlementId },
       success_url: request.successUrl,
       cancel_url: request.cancelUrl,
+      // Stripe's minimum. An abandoned checkout expires (and frees the reserved amount) in 30 minutes
+      // instead of the default 24 hours.
+      expires_at: Math.floor(Date.now() / 1000) + 30 * 60,
     });
     return { sessionId: session.id, url: session.url ?? request.cancelUrl };
   }

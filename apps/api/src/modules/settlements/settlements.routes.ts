@@ -6,6 +6,7 @@ import { asyncHandler, HttpError, parse } from '../../lib/http';
 import { currentUserId } from '../auth/auth.routes';
 import { groupBalances } from '../balances/balances.service';
 import { requireMember } from '../groups/membership';
+import { createSettlement } from './settlements.service';
 
 const CheckoutSchema = z.object({ toUserId: z.string(), amountMinor: z.number().int().positive() }).strict();
 const CashSchema = z.object({ fromUserId: z.string(), amountMinor: z.number().int().positive() }).strict();
@@ -14,18 +15,6 @@ const CashSchema = z.object({ fromUserId: z.string(), amountMinor: z.number().in
 export function settlementsRouter(deps: Deps): Router {
   const router = Router({ mergeParams: true });
   const { prisma, events, payments, config } = deps;
-
-  async function assertOwes(groupId: string, fromUserId: string, toUserId: string, amountMinor: number) {
-    if (fromUserId === toUserId) throw new HttpError(422, 'You cannot settle with yourself');
-    const balances = await groupBalances(prisma, groupId);
-    const from = balances.find((b) => b.userId === fromUserId);
-    const to = balances.find((b) => b.userId === toUserId);
-    if (!from || !to) throw new HttpError(404, 'Member not found');
-    if (from.amountMinor >= 0 || to.amountMinor <= 0) throw new HttpError(422, 'No debt between these members');
-    if (amountMinor > Math.min(-from.amountMinor, to.amountMinor)) {
-      throw new HttpError(422, 'Amount is more than is owed');
-    }
-  }
 
   router.get(
     '/',
@@ -47,20 +36,32 @@ export function settlementsRouter(deps: Deps): Router {
       const { groupId } = req.params;
       const { group } = await requireMember(prisma, groupId, userId);
       const input = parse(CheckoutSchema, req.body);
-      await assertOwes(groupId, userId, input.toUserId, input.amountMinor);
+      const settlement = await createSettlement(prisma, {
+        groupId,
+        fromUserId: userId,
+        toUserId: input.toUserId,
+        amountMinor: input.amountMinor,
+        status: 'PENDING',
+      });
 
+      // The Stripe call happens after the transaction commits, so no lock is held during network I/O.
       const recipient = await prisma.user.findUniqueOrThrow({ where: { id: input.toUserId } });
-      const settlement = await prisma.settlement.create({
-        data: { groupId, fromUserId: userId, toUserId: input.toUserId, amountMinor: input.amountMinor, status: 'PENDING' },
-      });
-      const checkout = await payments.createCheckout({
-        settlementId: settlement.id,
-        amountMinor: settlement.amountMinor,
-        currency: group.currency,
-        description: `SplitPay: ${group.name} – pay ${recipient.name}`,
-        successUrl: `${config.WEB_ORIGIN}/groups/${groupId}?settlement=${settlement.id}&status=success`,
-        cancelUrl: `${config.WEB_ORIGIN}/groups/${groupId}?settlement=${settlement.id}&status=cancelled`,
-      });
+      let checkout;
+      try {
+        checkout = await payments.createCheckout({
+          settlementId: settlement.id,
+          amountMinor: settlement.amountMinor,
+          currency: group.currency,
+          description: `SplitPay: ${group.name} – pay ${recipient.name}`,
+          successUrl: `${config.WEB_ORIGIN}/groups/${groupId}?settlement=${settlement.id}&status=success`,
+          cancelUrl: `${config.WEB_ORIGIN}/groups/${groupId}?settlement=${settlement.id}&status=cancelled`,
+        });
+      } catch (err) {
+        // Release the reserved amount, otherwise a failed Stripe call would block the debt forever.
+        await prisma.settlement.update({ where: { id: settlement.id }, data: { status: 'FAILED' } });
+        console.error('Stripe checkout creation failed', err);
+        throw new HttpError(502, 'The payment provider is unavailable; nothing was charged');
+      }
       await prisma.settlement.update({ where: { id: settlement.id }, data: { stripeSessionId: checkout.sessionId } });
       res.status(201).json({ settlementId: settlement.id, checkoutUrl: checkout.url });
     }),
@@ -74,15 +75,13 @@ export function settlementsRouter(deps: Deps): Router {
       const { groupId } = req.params;
       await requireMember(prisma, groupId, userId);
       const input = parse(CashSchema, req.body);
-      await assertOwes(groupId, input.fromUserId, userId, input.amountMinor);
-      const settlement = await prisma.$transaction(async (tx) => {
-        const created = await tx.settlement.create({
-          data: { groupId, fromUserId: input.fromUserId, toUserId: userId, amountMinor: input.amountMinor, status: 'RECORDED_CASH' },
-        });
-        await tx.activity.create({
-          data: { groupId, actorId: userId, type: 'settlement.cash', payload: { settlementId: created.id, amountMinor: created.amountMinor } },
-        });
-        return created;
+      const settlement = await createSettlement(prisma, {
+        groupId,
+        fromUserId: input.fromUserId,
+        toUserId: userId,
+        amountMinor: input.amountMinor,
+        status: 'RECORDED_CASH',
+        activity: { actorId: userId, type: 'settlement.cash' },
       });
       await events.publish({ type: 'settlement.updated', groupId, settlementId: settlement.id, status: settlement.status });
       res.status(201).json(settlement);
@@ -120,13 +119,15 @@ export function stripeWebhookRouter(deps: Deps): Router {
         return;
       }
       const status = event.type === 'checkout.completed' ? 'PAID' : 'EXPIRED';
-      // The status condition makes concurrent deliveries of the same event safe.
-      const updated = await prisma.settlement.updateMany({
-        where: { id: settlement.id, status: 'PENDING' },
-        data: { status, stripeEventId: event.id },
-      });
-      if (updated.count === 1) {
-        await prisma.activity.create({
+      // The status condition makes concurrent deliveries of the same event safe, and the activity row
+      // commits with the status change, so a crash between them cannot lose it.
+      const changed = await prisma.$transaction(async (tx) => {
+        const updated = await tx.settlement.updateMany({
+          where: { id: settlement.id, status: 'PENDING' },
+          data: { status, stripeEventId: event.id },
+        });
+        if (updated.count !== 1) return false;
+        await tx.activity.create({
           data: {
             groupId: settlement.groupId,
             actorId: settlement.fromUserId,
@@ -134,6 +135,9 @@ export function stripeWebhookRouter(deps: Deps): Router {
             payload: { settlementId: settlement.id, amountMinor: settlement.amountMinor },
           },
         });
+        return true;
+      });
+      if (changed) {
         await events.publish({ type: 'settlement.updated', groupId: settlement.groupId, settlementId: settlement.id, status });
       }
       res.json({ received: true });

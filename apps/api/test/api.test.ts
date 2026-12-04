@@ -243,6 +243,54 @@ describe('settlements', () => {
     const settlements = await request(app()).get(`/groups/${groupId}/settlements`).set(bob.auth).expect(200);
     expect(settlements.body.suggested).toEqual([{ fromUserId: bob.id, toUserId: alice.id, amountMinor: 2000 }]);
   });
+
+  it('counts an open checkout as reserved, so the same debt cannot be paid twice', async () => {
+    const { alice, bob, groupId } = await owingGroup();
+    const url = `/groups/${groupId}/settlements/checkout`;
+    const first = await request(app()).post(url).set(bob.auth).send({ toUserId: alice.id, amountMinor: 3000 }).expect(201);
+    await request(app()).post(url).set(bob.auth).send({ toUserId: alice.id, amountMinor: 3000 }).expect(422);
+    await request(app()).post(`/groups/${groupId}/settlements/cash`).set(alice.auth).send({ fromUserId: bob.id, amountMinor: 1 }).expect(422);
+
+    // When the open checkout expires, the debt can be settled again.
+    const expired = signedWebhook({
+      id: 'evt_expired',
+      object: 'event',
+      type: 'checkout.session.expired',
+      data: { object: { id: 'cs_test_1', object: 'checkout.session', metadata: { settlementId: first.body.settlementId } } },
+    });
+    await request(app()).post('/webhooks/stripe').set('stripe-signature', expired.signature).set('Content-Type', 'application/json').send(expired.body).expect(200);
+    await request(app()).post(url).set(bob.auth).send({ toUserId: alice.id, amountMinor: 3000 }).expect(201);
+  });
+
+  it('decides concurrent settlements one at a time and never overpays', async () => {
+    const { alice, bob, groupId } = await owingGroup();
+    const responses = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        request(app()).post(`/groups/${groupId}/settlements/cash`).set(alice.auth).send({ fromUserId: bob.id, amountMinor: 3000 }),
+      ),
+    );
+    expect(responses.map((r) => r.status).sort()).toEqual([201, 422, 422, 422, 422]);
+    const group = await request(app()).get(`/groups/${groupId}`).set(alice.auth).expect(200);
+    expect(group.body.balances.map((b: { amountMinor: number }) => b.amountMinor)).toEqual([0, 0]);
+    expect(await prisma.activity.count({ where: { groupId, type: 'settlement.cash' } })).toBe(1);
+  });
+
+  it('releases the reserved amount when Stripe checkout creation fails', async () => {
+    const { alice, bob, groupId } = await owingGroup();
+    const gateway = ctx.deps.payments as FakeStripeGateway;
+    const original = gateway.createCheckout.bind(gateway);
+    gateway.createCheckout = async () => {
+      throw new Error('stripe down');
+    };
+    try {
+      const failed = await request(app()).post(`/groups/${groupId}/settlements/checkout`).set(bob.auth).send({ toUserId: alice.id, amountMinor: 3000 }).expect(502);
+      expect(failed.body.message).toMatch(/nothing was charged/);
+      expect((await prisma.settlement.findFirstOrThrow({ where: { groupId } })).status).toBe('FAILED');
+    } finally {
+      gateway.createCheckout = original;
+    }
+    await request(app()).post(`/groups/${groupId}/settlements/checkout`).set(bob.auth).send({ toUserId: alice.id, amountMinor: 3000 }).expect(201);
+  });
 });
 
 describe('recurring expenses', () => {

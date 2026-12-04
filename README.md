@@ -1,27 +1,27 @@
 # SplitPay
 
-**Real-time group expense splitting and settlement.** Roommates, trip groups and teams add shared expenses, see live balances, and settle up with a minimal number of payments, paid through Stripe (test mode).
+**Split shared expenses, see balances change live, and settle up in the fewest payments.** Roommates, trip groups and teams add expenses; every member sees balances update in real time; a debt-simplification algorithm turns a web of IOUs into at most *n − 1* transfers, paid through Stripe Checkout (test mode) or recorded as cash.
 
-> Status: feature-complete source project with integration tests. Runs locally with Docker Compose; not deployed.
+> **Status:** source project with integration tests against real PostgreSQL and Redis. Runs locally with Docker Compose. Not deployed yet, so there is no live demo, screenshot or video; they will be added once it is hosted.
 
 ---
 
-## The problem
+## Demo
 
-Shared expenses are a constant source of friction: someone pays rent, someone else buys groceries, a third person books the cabin. Spreadsheets drift out of date, people forget who owes whom, and settling up often takes far more transfers than necessary. With 6 people who all paid for something, naive settlement can need up to 15 payments; SplitPay needs at most 5.
+Not available yet (see status). To try it locally, follow [Setup](#setup); the web app opens at http://localhost:5173.
 
-## What it does
+## Features
 
 | Feature | Details |
 | --- | --- |
-| **Groups** | Create a group, invite members by link, assign a default currency |
-| **Expenses** | Split equally, by exact amounts, by percentages or by shares; attach a receipt |
-| **Live balances** | Every member's balance updates instantly for everyone in the group over WebSockets |
-| **Accounts** | Email and password sign-up, RS256 access tokens, rotating refresh tokens with reuse detection |
-| **Debt simplification** | Greedy min-cash-flow algorithm turns the web of debts into the fewest transfers |
-| **Settle up** | Pay a suggested transfer through Stripe Checkout (test mode); a webhook marks it settled |
-| **Recurring expenses** | Rent and subscriptions are added automatically on a schedule (BullMQ jobs, 5 attempts with exponential backoff, dead-letter queue with replay) |
-| **Activity feed** | Every change is recorded and shown in a per-group timeline |
+| **Groups** | Create a group, invite members by link, choose the group currency |
+| **Expenses** | Split equally, by exact amounts, by percentages or by shares; retry-safe with an idempotency key |
+| **Live balances** | Every member's balances update instantly over WebSockets, across all API instances |
+| **Debt simplification** | Greedy min-cash-flow: at most *n − 1* transfers for *n* members with a balance |
+| **Settle up** | Pay a suggested transfer with Stripe Checkout (test mode), or the receiver records a cash payment |
+| **Recurring expenses** | Rent and subscriptions are added on a cron schedule by a BullMQ worker, with retries and a replayable dead-letter queue |
+| **Accounts** | Email and password, RS256 access tokens, rotating refresh tokens with reuse detection, rate-limited auth |
+| **Activity feed** | Every change is written to a per-group timeline |
 
 ## Architecture
 
@@ -40,7 +40,7 @@ flowchart LR
     end
 
     subgraph Jobs
-        BQ[BullMQ worker<br/>recurring expenses, 5 retries]
+        BQ[BullMQ worker<br/>recurring expenses, 5 attempts]
         DLQ[(Dead-letter queue<br/>npm run dlq:replay)]
     end
 
@@ -59,29 +59,93 @@ flowchart LR
     SVC -->|publish group events| RD
     RD -->|fan out| WS
     SVC -->|Checkout session| STRIPE
-    STRIPE -->|payment webhook| HOOK
+    STRIPE -->|signed webhook| HOOK
     HOOK --> SVC
     BQ --> RD
     BQ --> SVC
     BQ -.->|after the last attempt| DLQ
 ```
 
-The full design, including idempotency, retries, security and scaling, is in [`docs/architecture.md`](docs/architecture.md). More diagrams (sequence, class, ER, state, activity, deployment) are in [`docs/diagrams/`](docs/diagrams/).
-
-## Tech stack
+The full design is in [`docs/architecture.md`](docs/architecture.md); sequence, class, ER, state, activity and deployment diagrams are in [`docs/diagrams/`](docs/diagrams/), and the decisions behind them in [`docs/adr/`](docs/adr/).
 
 | Layer | Technology |
 | --- | --- |
 | API | Node.js 20, Express, TypeScript, Zod |
-| Data access | Prisma ORM, PostgreSQL 16 |
-| Real time | Socket.IO; every API instance and the job worker share a Redis pub/sub channel |
+| Data | PostgreSQL 16 through Prisma |
+| Real time | Socket.IO, fed by one Redis pub/sub channel |
 | Jobs | BullMQ on Redis |
-| Payments | Stripe Checkout and webhooks (test mode only) |
-| Auth | JWT (RS256) access tokens, refresh tokens in httpOnly cookies |
-| Frontend | React 18, TypeScript, Vite, TanStack Query |
-| Quality | Vitest, Supertest, ESLint, Prettier, GitHub Actions CI |
+| Payments | Stripe Checkout and signed webhooks (test mode only) |
+| Frontend | React 18, Vite, TanStack Query |
+| Quality | Vitest and Supertest against real Postgres and Redis, `tsc` type checks, GitHub Actions CI |
 
-## Quick start
+## Engineering decisions and trade-offs
+
+### Why Redis pub/sub?
+
+Several API instances can run at once, and the BullMQ worker writes expenses too. After each committed write, the writer publishes a small event (`expense.created`, `settlement.updated`, …) to the `splitpay:group-events` channel; every API instance subscribes and emits it to the sockets in that group's room, and the browser refetches. The Socket.IO Redis adapter was considered, but the worker is not a Socket.IO server, so a plain channel serves both. Redis is already needed for BullMQ and rate limits, so this adds no infrastructure.
+
+**Trade-off:** pub/sub is at-most-once. A client that was disconnected misses events, so it refetches everything on reconnect. Events carry IDs, not data, so a missed or stale event can never show a wrong balance. ([ADR-0003](docs/adr/0003-redis-pubsub.md))
+
+### How do you handle concurrent expense creation?
+
+The client sends an `idempotencyKey` with each new expense, backed by a unique index. A retry with the same key returns the original expense with `200`. When two identical requests race, both pass the "already exists?" check, one insert wins, and the other hits the unique violation (Prisma `P2002`); that request then loads and returns the winner's expense instead of failing with `500`. A test fires identical requests in parallel and checks that exactly one expense exists.
+
+### How do you prevent duplicate Stripe webhook processing?
+
+Stripe delivers at least once, so the handler is written to be safe on repeats:
+
+1. The signature is verified on the raw body; unsigned or tampered events get `400`.
+2. If the event ID is already stored on the settlement, or the settlement is no longer `PENDING`, the event is acknowledged and ignored.
+3. The status change is `UPDATE … WHERE status = 'PENDING'` inside a transaction with its activity row. If two deliveries race past step 2, only one update matches a row; the other changes nothing and publishes nothing.
+
+### How do you stop a debt being paid twice?
+
+Paying is a two-step flow (start checkout, Stripe confirms later), so a debtor could open several checkouts for the same $30 before any completes. Every new settlement now runs in one transaction that:
+
+- takes a per-group Postgres advisory lock (`pg_advisory_xact_lock`), so settlements for a group are decided one at a time;
+- treats checkouts still `PENDING` as already reserved, and refuses any amount larger than what is still owed after them (`422`);
+- inserts the settlement before releasing the lock.
+
+The Stripe call happens after the transaction commits, so no lock is held during network I/O. If Stripe fails, the settlement is marked `FAILED` (releasing the reservation) and the client gets `502` with "nothing was charged". Checkout sessions expire after 30 minutes, and the `checkout.session.expired` webhook releases the reservation too. Tests cover five concurrent cash payments for one debt (one succeeds, four get `422`), a second checkout while the first is open, and a Stripe outage.
+
+### How does the debt simplification algorithm work?
+
+Each member's balance is reduced to one number: positive if the group owes them, negative if they owe. Creditors and debtors are sorted by size (ties broken by user ID so the output is deterministic). The algorithm repeatedly matches the largest debtor with the largest creditor for the smaller of the two amounts; each transfer settles at least one person fully, so there are at most *n − 1* transfers. It runs in *O(n log n)*.
+
+**Trade-off:** finding the true minimum number of transfers is NP-hard (it means finding the most zero-sum subgroups). The greedy result is optimal in many real cases and never worse than *n − 1*, which is the practical bound users notice. Six people who all paid something can need up to 15 pairwise payments; this produces at most 5.
+
+### How do you maintain ledger consistency?
+
+- **Integer money.** Amounts are stored as integer minor units (cents). Splits that don't divide evenly hand out the leftover cents deterministically, and the splits always sum to the total ([ADR-0001](docs/adr/0001-integer-money.md)).
+- **No stored balances.** An expense is one payer credit plus one debit per participant, written in a single transaction with its activity row. Balances are computed from the ledger in one SQL aggregate (`paid − owed + settlements sent − settlements received`), counting only `PAID` and `RECORDED_CASH` settlements, so there is no balance column that can drift ([ADR-0002](docs/adr/0002-ledger-balances.md)).
+- **Guarded removals.** A member who still has a non-zero balance can't be removed, and only the payer or the group owner can delete an expense.
+- **Events after commit.** Real-time events are published only after the transaction commits, so clients never see a change that was rolled back.
+
+### How do you recover failed background jobs?
+
+Recurring expenses run as BullMQ job schedulers. A failing job is retried 5 times with exponential backoff (30 s, 1 m, 2 m, 4 m). After the last attempt it is copied to the `recurring-expenses-dlq` queue with the error, so nothing is lost silently. Once the cause is fixed, `npm run dlq:replay` puts dead-lettered jobs back on the main queue. Each run uses the idempotency key `recurring:<rule>:<UTC date>`, so a retry or a replay can never create the same period's expense twice.
+
+## Testing
+
+```bash
+docker run -d -p 55433:5432 -e POSTGRES_USER=splitpay -e POSTGRES_PASSWORD=splitpay -e POSTGRES_DB=splitpay_test postgres:16
+docker run -d -p 56379:6379 redis:7-alpine
+cd apps/api && npm install && npx prisma generate && npm run lint && npm test
+```
+
+**Results: 35 tests, 35 passing; `tsc` type check clean.** Measured locally on 2026-12-03 (Windows 11, Node.js, PostgreSQL 16 and Redis 7 in Docker); the same suite runs in CI on every push.
+
+| Suite | Tests | What it covers |
+| --- | --- | --- |
+| `api.test.ts` | 21 | Auth and refresh-token reuse, rate limits, splits and rounding, idempotency (including parallel duplicates), membership rules, pagination, Stripe webhook signatures and duplicates, overpayment, reserved checkouts, concurrent settlements, Stripe outage |
+| `recurring.redis.test.ts` | 3 | BullMQ scheduling, retries, dead-lettering and replay against real Redis |
+| `realtime.test.ts` | 2 | WebSocket fan-out to other members; sockets without a valid token are refused |
+| `debtSimplifier.test.ts` | 4 | At most *n − 1* transfers, every balance zeroed, settled groups, zero-sum check |
+| `splitCalculator.test.ts` | 5 | Equal, exact, percentage and share splits; leftover cents |
+
+Stripe Checkout session creation is the only faked call; webhooks are signed with a real Stripe signature. No load or latency numbers are published yet because none have been measured.
+
+## Setup
 
 ```bash
 cp .env.example .env        # add an RS256 key pair and Stripe test keys (instructions inside)
@@ -93,7 +157,7 @@ docker compose up           # postgres, redis, api, worker, web
 
 To receive Stripe webhooks locally, run `stripe listen --forward-to localhost:4000/webhooks/stripe` with the Stripe CLI and put the `whsec_` value it prints in `.env`. Pay with test card `4242 4242 4242 4242`.
 
-## API
+### API
 
 | Method | Path | Purpose |
 | --- | --- | --- |
@@ -109,17 +173,7 @@ To receive Stripe webhooks locally, run `stripe listen --forward-to localhost:40
 | GET/POST/DELETE | `/groups/:id/recurring` | Recurring expenses (BullMQ job schedulers) |
 | POST | `/webhooks/stripe` | Signed Stripe events |
 
-## Tests
-
-```bash
-docker run -d -p 55433:5432 -e POSTGRES_USER=splitpay -e POSTGRES_PASSWORD=splitpay -e POSTGRES_DB=splitpay_test postgres:16
-docker run -d -p 56379:6379 redis:7-alpine
-cd apps/api && npm install && npx prisma generate && npm test
-```
-
-32 tests run against real PostgreSQL and Redis: split maths, debt simplification, auth and token rotation, membership rules, idempotency (including concurrent duplicate requests), Stripe webhook signatures and duplicate deliveries, cash settlements, BullMQ scheduling, retries and the dead-letter queue, and WebSocket fan-out. Stripe Checkout creation is the only faked call.
-
-## Project structure
+### Project structure
 
 ```
 splitpay/
@@ -127,42 +181,37 @@ splitpay/
 │   ├── api/
 │   │   ├── prisma/schema.prisma      # data model
 │   │   ├── src/
-│   │   │   ├── index.ts              # HTTP + WebSocket server bootstrap
-│   │   │   ├── app.ts                # Express app, middleware, routes
-│   │   │   ├── config.ts             # env parsing with Zod
 │   │   │   ├── domain/               # pure logic: splits, debt simplifier
 │   │   │   ├── modules/              # auth, groups, expenses, balances, settlements
 │   │   │   ├── realtime/             # Socket.IO gateway (Redis pub/sub)
-│   │   │   ├── jobs/                 # BullMQ recurring expenses
-│   │   │   ├── worker.ts             # job worker entry point
-│   │   │   └── lib/                  # prisma, redis, stripe clients
+│   │   │   ├── jobs/                 # BullMQ recurring expenses and dead-letter queue
+│   │   │   ├── scripts/replay-dlq.ts # re-queue dead-lettered jobs
+│   │   │   └── lib/                  # Stripe, HTTP helpers, clients
 │   │   └── test/
 │   └── web/                          # React + Vite SPA
-├── docs/
-│   ├── architecture.md
-│   ├── diagrams/                     # sequence, class, ER, state, activity, deployment
-│   └── adr/
+├── docs/                             # architecture, diagrams, ADRs
 ├── docker-compose.yml
-├── .env.example
 └── .github/workflows/ci.yml
 ```
 
-## Skills demonstrated
+## Limitations and roadmap
 
-Node.js · Express · TypeScript · Prisma ORM · Zod · PostgreSQL · Redis · WebSockets (Socket.IO) · BullMQ · Stripe payments and webhooks · JWT (RS256) · React · algorithms (min cash flow) · event-driven design · Docker · CI/CD
+**Known limitations**
 
-## Status
+- Not deployed; no hosted demo yet
+- Single currency per group; no exchange rates
+- Stripe refunds are not handled (a refunded payment stays `PAID`)
+- Settlements are serialised per group by an advisory lock; fine for groups of people, not for one group with very high write volume
+- Real-time delivery is at-most-once by design; clients recover by refetching
+- No load testing yet, so no throughput or latency figures
 
-- [x] Architecture, diagrams and design decisions
-- [x] Debt simplification and split calculator
-- [x] Auth with rotating refresh tokens, groups and invites
-- [x] Expenses with idempotency keys and ledger-derived balances
-- [x] Real-time updates over WebSockets
-- [x] Stripe Checkout settlement with signed, idempotent webhooks
-- [x] Recurring expenses with BullMQ, retries with backoff and a replayable dead-letter queue
-- [x] React web app
+**Roadmap**
+
+- [ ] Deploy with a public demo, screenshots and a short walkthrough video
+- [ ] Measure p50/p95 latency for expense creation and balance reads under load
+- [ ] Handle `charge.refunded` webhooks
 - [ ] Multi-currency groups with exchange rates
-- [ ] Receipt scanning (OCR)
+- [ ] Receipt upload and scanning
 
 ## License
 

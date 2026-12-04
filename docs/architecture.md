@@ -7,7 +7,7 @@
 | Money is never wrong | Amounts are stored as integer minor units (cents); splits distribute rounding remainders deterministically; balances are derived from ledger entries, never edited directly |
 | Everyone sees changes instantly | Every write publishes a group event on Redis; Socket.IO pushes it to members of that group's room |
 | Fewest possible payments | A greedy min-cash-flow algorithm produces at most n − 1 transfers for n members |
-| Nothing happens twice | Expenses accept an idempotency key, recurring runs have one key per rule and day, and Stripe webhooks are processed once per event ID |
+| Nothing happens twice | Expenses accept an idempotency key, recurring runs have one key per rule and day, Stripe webhooks are processed once per event ID, and a debt cannot be settled twice, even with checkouts still open |
 | Failures are recoverable | Recurring jobs retry with exponential backoff, then land in a dead-letter queue that can be replayed |
 | Scales horizontally | Stateless API instances; every instance subscribes to one Redis pub/sub channel and emits to its own sockets |
 
@@ -101,7 +101,10 @@ Implemented in `apps/api/src/domain/debtSimplifier.ts`, with tests.
 | --- | --- | --- |
 | Add expense | Client retry, double click | Optional `idempotencyKey` (unique index). A repeat returns the original expense with `200`; if two identical requests race, the unique index lets one insert win and the other returns the winner's expense |
 | Recurring expense run | Job retry, duplicate job | Key `recurring:<rule>:<UTC date>`, so a period produces at most one expense |
-| Stripe webhook | Stripe redelivers events | Signature verified; skipped if the event ID is already stored; status changes only `WHERE status = 'PENDING'` |
+| Stripe webhook | Stripe redelivers events | Signature verified; skipped if the event ID is already stored; status changes only `WHERE status = 'PENDING'`, in one transaction with the activity row; the event is published only if a row changed |
+| Settle a debt | Several open checkouts, concurrent cash records | Each new settlement runs in a transaction holding a per-group advisory lock (`pg_advisory_xact_lock`). Checkouts still `PENDING` count as reserved, and an amount larger than what is still owed after them is refused with `422`, so concurrent requests can never pay more than the debt |
+| Stripe outage at checkout | Checkout session creation fails | The Stripe call runs after the transaction commits (no lock held during network I/O). On failure the settlement is marked `FAILED`, releasing the reservation, and the client gets `502` |
+| Abandoned checkout | Debtor never pays | Checkout sessions expire after 30 minutes; the `checkout.session.expired` webhook marks the settlement `EXPIRED`, releasing the reservation |
 | Recurring job failure | Database or Redis outage | 5 attempts with exponential backoff (30 s, 1 m, 2 m, 4 m); after the last attempt the job is copied to `recurring-expenses-dlq` with the error, then replayed with `npm run dlq:replay` |
 | Missed real-time event | Socket disconnected | Delivery is at-most-once; the client refetches everything on reconnect |
 
